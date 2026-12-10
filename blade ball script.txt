@@ -1,0 +1,639 @@
+--[[=================================================================
+    AUTO BLOCK  v3  (tuned + fixes + player-velocity + Q after F only)
+    ---------------------------------------------------------------
+    SPEED-ADAPTIVE BURST
+      Burst config now scales with the threat's speed:
+
+        Speed        Taps   Spacing   Lead floor
+        < 200        3      0.120s    0.30s
+        200 - 349    4      0.070s    0.30s
+        350 - 499    5      0.045s    0.32s
+        500 +        7      0.028s    0.36s
+
+      At 633 st/s: burst = 7 taps x 0.028s = 0.196s coverage,
+      lead floor = 0.36s -> ball starts 228 st away, first burst
+      covers 228->104 st, next burst 104->-20 st. Overlap on impact.
+    Everything else identical to the version you liked.
+=================================================================]]
+
+local Players             = game:GetService("Players")
+local RunService          = game:GetService("RunService")
+local UserInputService    = game:GetService("UserInputService")
+local TweenService        = game:GetService("TweenService")
+local Workspace           = game:GetService("Workspace")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LocalPlayer = Players.LocalPlayer
+
+--=============================================================
+-- CONFIG
+--=============================================================
+local Config = {
+    BlockKey          = Enum.KeyCode.F,
+
+    -- burst defaults (used for speeds < 200)
+    MultiTapCount     = 3,
+    MultiTapSpacing   = 0.12,
+    MultiTapHoldTime  = 0.035,
+
+    FailsafeEnabled   = true,
+    FailsafeKey       = Enum.KeyCode.Q,
+    FailsafeDistance  = 22,
+    FailsafeCooldown  = 0.25,
+    FailsafeHoldTime  = 0.06,
+    FailsafeFWindow   = 0.20,
+    FailsafeAfterFDelay = 0.12,
+
+    MinSpeed          = 30,
+    Range             = 320,
+    AimTolerance      = 42,
+
+    StartBlockDistance = 18,
+    DistanceDecay      = 0.92,
+    MinBlockDistance   = 18.0,
+
+    StartReactionTime  = 0.60,
+    ReactionDecay      = 0.92,
+    MinReactionTime    = 0.30,
+
+    MaxTimeTriggerDist = 250,   -- << raised: fast balls need to trigger from far
+
+    BlockCooldown      = 0.03,
+    ScanInterval       = 0.008,
+    ResetAfterIdle     = 7,
+
+    SpeedupThreshold   = 1.4,
+
+    IgnoreAnchored     = true,
+    IgnoreTeammates    = true,
+    ShowHighlight      = true,
+    Debug              = true,
+}
+
+--=============================================================
+-- STATE
+--=============================================================
+local running            = true
+local enabled            = true
+local blocking           = false
+local blockCount         = 0
+local lastBlock          = 0
+local lastThreat         = 0
+local lastFailsafe       = 0
+local reactionTime       = Config.StartReactionTime
+local blockDistance      = Config.StartBlockDistance
+local scanAccum          = 0
+local conns              = {}
+local threatHl           = nil
+local lastBlockedPart    = nil
+local lastBlockedPartAt  = 0
+local windowsResetNeeded = false
+
+local lastSpeed = setmetatable({}, { __mode = "k" })
+
+--=============================================================
+-- SPEED-ADAPTIVE HELPERS
+--=============================================================
+local function getBurstConfig(speed)
+    if speed >= 500 then return 7, 0.028
+    elseif speed >= 350 then return 5, 0.045
+    elseif speed >= 200 then return 4, 0.070
+    else return Config.MultiTapCount, Config.MultiTapSpacing
+    end
+end
+
+local function getReactionFloor(speed)
+    if speed >= 500 then return 0.36
+    elseif speed >= 350 then return 0.32
+    else return Config.MinReactionTime
+    end
+end
+
+--=============================================================
+-- GUI
+--=============================================================
+local function buildGui()
+    local parent = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+
+    local screen = Instance.new("ScreenGui")
+    screen.Name           = "AutoBlockGui"
+    screen.ResetOnSpawn   = false
+    screen.IgnoreGuiInset = true
+    screen.DisplayOrder   = 999
+    screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screen.Parent         = parent
+
+    local main = Instance.new("Frame")
+    main.Size             = UDim2.fromOffset(260, 240)
+    main.Position         = UDim2.new(0, 24, 0.28, 0)
+    main.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+    main.BorderSizePixel  = 0
+    main.Active           = true
+    main.Parent           = screen
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color     = Color3.fromRGB(60, 60, 78)
+    stroke.Thickness = 1
+    stroke.Parent    = main
+
+    local bar = Instance.new("Frame")
+    bar.Size             = UDim2.new(1, 0, 0, 28)
+    bar.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+    bar.BorderSizePixel  = 0
+    bar.Parent           = main
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 8)
+
+    local title = Instance.new("TextLabel")
+    title.Size                   = UDim2.new(1, -70, 1, 0)
+    title.Position               = UDim2.fromOffset(10, 0)
+    title.BackgroundTransparency = 1
+    title.Text                   = "Auto Block"
+    title.TextColor3             = Color3.fromRGB(235, 235, 245)
+    title.Font                   = Enum.Font.GothamBold
+    title.TextSize               = 13
+    title.TextXAlignment         = Enum.TextXAlignment.Left
+    title.Parent                 = bar
+
+    local function mkBtn(text, color, xOff)
+        local b = Instance.new("TextButton")
+        b.Size             = UDim2.fromOffset(22, 20)
+        b.Position         = UDim2.new(1, xOff, 0, 4)
+        b.BackgroundColor3 = color
+        b.Text             = text
+        b.TextColor3       = Color3.fromRGB(235, 235, 245)
+        b.Font             = Enum.Font.GothamBold
+        b.TextSize         = 14
+        b.BorderSizePixel  = 0
+        b.Parent           = bar
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+        return b
+    end
+
+    local closeBtn = mkBtn("X", Color3.fromRGB(78, 40, 46), -26)
+    local minBtn   = mkBtn("-", Color3.fromRGB(46, 46, 60), -52)
+
+    local body = Instance.new("Frame")
+    body.Size                   = UDim2.new(1, -16, 1, -36)
+    body.Position               = UDim2.fromOffset(8, 32)
+    body.BackgroundTransparency = 1
+    body.Parent                 = main
+
+    local function mkLbl(y, text, col)
+        local l = Instance.new("TextLabel")
+        l.Size                   = UDim2.new(1, 0, 0, 18)
+        l.Position               = UDim2.fromOffset(0, y)
+        l.BackgroundTransparency = 1
+        l.Text                   = text
+        l.TextColor3             = col or Color3.fromRGB(198, 198, 214)
+        l.Font                   = Enum.Font.Gotham
+        l.TextSize               = 13
+        l.TextXAlignment         = Enum.TextXAlignment.Left
+        l.Parent                 = body
+        return l
+    end
+
+    local statusLbl = mkLbl(0,  "Status : ACTIVE", Color3.fromRGB(110, 230, 150))
+    local blockLbl  = mkLbl(20, "Blocks : 0")
+    local windowLbl = mkLbl(40, string.format("Distance window : %.1f st", Config.StartBlockDistance))
+    local timeLbl   = mkLbl(60, string.format("Time window     : %.3fs", Config.StartReactionTime))
+    local threatLbl = mkLbl(80, "Threat : none", Color3.fromRGB(150, 150, 170))
+
+    local toggle = Instance.new("TextButton")
+    toggle.Size             = UDim2.new(1, 0, 0, 26)
+    toggle.Position         = UDim2.fromOffset(0, 108)
+    toggle.BackgroundColor3 = Color3.fromRGB(36, 90, 58)
+    toggle.Text             = "ENABLED"
+    toggle.TextColor3       = Color3.fromRGB(235, 255, 240)
+    toggle.Font             = Enum.Font.GothamBold
+    toggle.TextSize         = 13
+    toggle.BorderSizePixel  = 0
+    toggle.Parent           = body
+    Instance.new("UICorner", toggle).CornerRadius = UDim.new(0, 6)
+
+    local hlToggle = Instance.new("TextButton")
+    hlToggle.Size             = UDim2.new(1, 0, 0, 22)
+    hlToggle.Position         = UDim2.fromOffset(0, 140)
+    hlToggle.BackgroundColor3 = Color3.fromRGB(70, 40, 40)
+    hlToggle.Text             = "RED HIGHLIGHT : ON"
+    hlToggle.TextColor3       = Color3.fromRGB(255, 220, 220)
+    hlToggle.Font             = Enum.Font.Gotham
+    hlToggle.TextSize         = 12
+    hlToggle.BorderSizePixel  = 0
+    hlToggle.Parent           = body
+    Instance.new("UICorner", hlToggle).CornerRadius = UDim.new(0, 6)
+
+    local qToggle = Instance.new("TextButton")
+    qToggle.Size             = UDim2.new(1, 0, 0, 22)
+    qToggle.Position         = UDim2.fromOffset(0, 168)
+    qToggle.BackgroundColor3 = Color3.fromRGB(46, 56, 78)
+    qToggle.Text             = "Q FAILSAFE : ON"
+    qToggle.TextColor3       = Color3.fromRGB(220, 230, 255)
+    qToggle.Font             = Enum.Font.Gotham
+    qToggle.TextSize         = 12
+    qToggle.BorderSizePixel  = 0
+    qToggle.Parent           = body
+    Instance.new("UICorner", qToggle).CornerRadius = UDim.new(0, 6)
+
+    local dragging, dragStart, startPos = false, nil, nil
+    bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            dragging  = true
+            dragStart = input.Position
+            startPos  = main.Position
+        end
+    end)
+    table.insert(conns, UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch then
+            local d = input.Position - dragStart
+            main.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    table.insert(conns, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        body.Visible = not minimized
+        TweenService:Create(main,
+            TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { Size = minimized and UDim2.fromOffset(260, 28) or UDim2.fromOffset(260, 240) }
+        ):Play()
+        minBtn.Text = minimized and "+" or "-"
+    end)
+
+    return {
+        screen = screen, main = main, body = body, stroke = stroke,
+        status = statusLbl, blocks = blockLbl, window = windowLbl,
+        timeLbl = timeLbl, threat = threatLbl,
+        toggle = toggle, hl = hlToggle, q = qToggle, close = closeBtn,
+    }
+end
+
+local UI = buildGui()
+
+local function refreshLabels()
+    UI.status.Text = enabled and "Status : ACTIVE" or "Status : PAUSED"
+    UI.status.TextColor3 = enabled
+        and Color3.fromRGB(110, 230, 150)
+        or  Color3.fromRGB(235, 170, 90)
+    UI.blocks.Text  = "Blocks : " .. blockCount
+    UI.window.Text  = string.format("Distance window : %.1f st", blockDistance)
+    UI.timeLbl.Text = string.format("Time window     : %.3fs", reactionTime)
+end
+
+--=============================================================
+-- RED HIGHLIGHT
+--=============================================================
+local function setRed(on)
+    if not Config.ShowHighlight then
+        if threatHl then threatHl.Enabled = false end
+        return
+    end
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    if on then
+        if not threatHl or threatHl.Parent ~= char then
+            if threatHl then threatHl:Destroy() end
+            threatHl = Instance.new("Highlight")
+            threatHl.Name                = "AutoBlockThreat"
+            threatHl.FillColor           = Color3.fromRGB(255, 40, 40)
+            threatHl.OutlineColor        = Color3.fromRGB(255, 0, 0)
+            threatHl.FillTransparency    = 0.35
+            threatHl.OutlineTransparency = 0
+            threatHl.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop
+            threatHl.Adornee             = char
+            threatHl.Parent              = char
+        end
+        threatHl.Enabled = true
+    elseif threatHl then
+        threatHl.Enabled = false
+    end
+end
+
+--=============================================================
+-- KEY PRESS
+--=============================================================
+local function pressKey(key, down)
+    local ok = pcall(function()
+        VirtualInputManager:SendKeyEvent(down, key, false, game)
+    end)
+    if not ok and Config.Debug then
+        warn("[AutoBlock] SendKeyEvent failed for " .. tostring(key))
+    end
+end
+
+local function singleTap(key, holdTime)
+    pressKey(key, true)
+    task.delay(holdTime, function() pressKey(key, false) end)
+end
+
+--=============================================================
+-- HELPERS
+--=============================================================
+local function getChar()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or hum.Health <= 0 then return nil end
+    return char, hrp
+end
+
+local function isFriendly(part)
+    if not Config.IgnoreTeammates then return false end
+    if not LocalPlayer.Team then return false end
+    local node = part
+    while node and node ~= Workspace do
+        local plr = Players:GetPlayerFromCharacter(node)
+        if plr then return plr.Team == LocalPlayer.Team end
+        node = node.Parent
+    end
+    return false
+end
+
+local function getCharacterOwner(part)
+    local node = part
+    while node and node ~= Workspace do
+        if node:IsA("Model") then
+            local hum = node:FindFirstChildOfClass("Humanoid")
+            if hum then return node end
+        end
+        node = node.Parent
+    end
+    return nil
+end
+
+--=============================================================
+-- THREAT SCAN
+--=============================================================
+local function scanForThreat(char, hrp)
+    local origin = hrp.Position
+    local bestPart, bestTime, bestDist, bestSpeed = nil, math.huge, math.huge, 0
+
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if not obj:IsA("BasePart") then continue end
+        if obj:IsDescendantOf(char) then continue end
+        if Config.IgnoreAnchored and obj.Anchored then continue end
+
+        local vel = obj.AssemblyLinearVelocity
+        local owner = getCharacterOwner(obj)
+        if owner then
+            local ownerHrp = owner:FindFirstChild("HumanoidRootPart")
+            if ownerHrp then
+                vel = vel - ownerHrp.AssemblyLinearVelocity
+            end
+        end
+
+        local speed = vel.Magnitude
+
+        local prevSpeed = lastSpeed[obj]
+        if prevSpeed
+           and speed >= Config.MinSpeed
+           and speed >= prevSpeed * Config.SpeedupThreshold then
+            if Config.Debug then
+                print(string.format(
+                    "[AutoBlock] SPEEDUP %.0f -> %.0f st/s, resetting windows",
+                    prevSpeed, speed))
+            end
+            windowsResetNeeded = true
+        end
+        lastSpeed[obj] = speed
+
+        if speed < Config.MinSpeed then continue end
+
+        local toMe = origin - obj.Position
+        local dist = toMe.Magnitude
+        if dist > Config.Range or dist < 0.5 then continue end
+
+        if vel:Dot(toMe) <= 0 then continue end
+
+        local dir   = vel / speed
+        local along = toMe:Dot(dir)
+        local perp  = (toMe - dir * along).Magnitude
+        if perp > Config.AimTolerance then continue end
+
+        if isFriendly(obj) then continue end
+
+        if dist < bestDist then
+            bestDist  = dist
+            bestTime  = along / speed
+            bestPart  = obj
+            bestSpeed = speed
+        end
+    end
+
+    return bestPart, bestTime, bestDist, bestSpeed
+end
+
+--=============================================================
+-- BLOCK — speed-adaptive multi-tap burst
+--=============================================================
+local function doBlock(part, distAtFire, tImpactAtFire, speedAtFire, trigger)
+    blocking  = true
+    blockCount = blockCount + 1
+    lastBlock  = os.clock()
+
+    lastBlockedPart   = part
+    lastBlockedPartAt = os.clock()
+
+    local count, spacing = getBurstConfig(speedAtFire or 0)
+    local hold = Config.MultiTapHoldTime
+
+    for i = 0, count - 1 do
+        local delay = i * spacing
+        task.delay(delay, function()
+            if not running or not enabled then return end
+            singleTap(Config.BlockKey, hold)
+        end)
+    end
+
+    local totalBurst = (count - 1) * spacing + hold
+    task.delay(totalBurst, function() blocking = false end)
+
+    blockDistance = math.max(Config.MinBlockDistance,
+                             blockDistance * Config.DistanceDecay)
+    reactionTime  = math.max(Config.MinReactionTime,
+                             reactionTime * Config.ReactionDecay)
+
+    if Config.Debug then
+        print(string.format(
+            "[AutoBlock] F-BLOCK #%d [%s] @ %.1f st / %.3fs / %.0f st/s | %d taps x %.3fs (%.3fs) | next dist %.1f st | next time %.3fs",
+            blockCount, trigger, distAtFire, tImpactAtFire, speedAtFire,
+            count, spacing, totalBurst, blockDistance, reactionTime))
+    end
+
+    TweenService:Create(UI.stroke, TweenInfo.new(0.08), {
+        Color = Color3.fromRGB(120, 230, 150), Thickness = 2,
+    }):Play()
+    task.delay(0.14 + totalBurst, function()
+        TweenService:Create(UI.stroke, TweenInfo.new(0.22), {
+            Color = Color3.fromRGB(60, 60, 78), Thickness = 1,
+        }):Play()
+    end)
+
+    refreshLabels()
+end
+
+--=============================================================
+-- FAILSAFE (Q)
+--=============================================================
+local function doFailsafe(distAtFire, speedAtFire)
+    lastFailsafe = os.clock()
+    singleTap(Config.FailsafeKey, Config.FailsafeHoldTime)
+    if Config.Debug then
+        print(string.format(
+            "[AutoBlock] Q-FAILSAFE @ %.1f st / %.0f st/s",
+            distAtFire, speedAtFire))
+    end
+end
+
+--=============================================================
+-- MAIN LOOP
+--=============================================================
+table.insert(conns, RunService.Heartbeat:Connect(function(dt)
+    if not running then return end
+
+    if windowsResetNeeded then
+        blockDistance = Config.StartBlockDistance
+        reactionTime  = Config.StartReactionTime
+        windowsResetNeeded = false
+        refreshLabels()
+    end
+
+    if Config.ResetAfterIdle > 0
+    and (blockDistance ~= Config.StartBlockDistance
+      or reactionTime  ~= Config.StartReactionTime)
+    and os.clock() - lastThreat > Config.ResetAfterIdle then
+        blockDistance = Config.StartBlockDistance
+        reactionTime  = Config.StartReactionTime
+        refreshLabels()
+    end
+
+    scanAccum = scanAccum + dt
+    if scanAccum < Config.ScanInterval then return end
+    scanAccum = 0
+
+    if not enabled then
+        setRed(false)
+        UI.threat.Text = "Threat : disabled"
+        return
+    end
+
+    local char, hrp = getChar()
+    if not char then
+        setRed(false)
+        return
+    end
+
+    local threat, tImpact, dist, speed = scanForThreat(char, hrp)
+
+    if threat then
+        lastThreat = os.clock()
+        setRed(true)
+        UI.threat.Text = string.format("Threat : %.1f st / %.2fs / %.0f st/s",
+                                        dist, tImpact, speed)
+        UI.threat.TextColor3 = Color3.fromRGB(255, 120, 120)
+    else
+        setRed(false)
+        UI.threat.Text = "Threat : none"
+        UI.threat.TextColor3 = Color3.fromRGB(150, 150, 170)
+    end
+
+    if not threat then return end
+
+    local now = os.clock()
+
+    -- F BLOCK
+    if not blocking then
+        local sameAsLast = (threat == lastBlockedPart)
+        local cd = sameAsLast and 0.0 or Config.BlockCooldown
+        if now - lastBlock >= cd then
+            local dynamicFloor = (speed or 0) * Config.ScanInterval * 1.6
+            if dist <= 20 then dynamicFloor = dynamicFloor * 1.2 end
+            local effectiveDist = math.max(blockDistance, dynamicFloor)
+
+            -- speed-adaptive reaction floor
+            local floorRT = getReactionFloor(speed or 0)
+            local effectiveRT = math.max(reactionTime, floorRT)
+
+            local distTrigger = dist <= effectiveDist
+            local timeTrigger = (tImpact <= effectiveRT)
+                            and (dist <= Config.MaxTimeTriggerDist)
+
+            if distTrigger or timeTrigger then
+                doBlock(threat, dist, tImpact, speed,
+                        distTrigger and "DIST" or "TIME")
+            end
+        end
+    end
+
+    -- Q failsafe
+    local fAttemptedThisBall =
+           blocking
+        or (threat == lastBlockedPart)
+        or ((now - lastBlock) < Config.FailsafeFWindow)
+
+    local timeSinceF = now - lastBlock
+
+    if Config.FailsafeEnabled
+    and fAttemptedThisBall
+    and timeSinceF >= Config.FailsafeAfterFDelay
+    and dist <= Config.FailsafeDistance
+    and (now - lastFailsafe) >= Config.FailsafeCooldown then
+        doFailsafe(dist, speed)
+    end
+end))
+
+--=============================================================
+-- BUTTONS
+--=============================================================
+UI.toggle.MouseButton1Click:Connect(function()
+    enabled = not enabled
+    UI.toggle.Text = enabled and "ENABLED" or "DISABLED"
+    UI.toggle.BackgroundColor3 = enabled
+        and Color3.fromRGB(36, 90, 58)
+        or  Color3.fromRGB(90, 40, 46)
+    refreshLabels()
+end)
+
+UI.hl.MouseButton1Click:Connect(function()
+    Config.ShowHighlight = not Config.ShowHighlight
+    UI.hl.Text = "RED HIGHLIGHT : " .. (Config.ShowHighlight and "ON" or "OFF")
+    UI.hl.BackgroundColor3 = Config.ShowHighlight
+        and Color3.fromRGB(70, 40, 40)
+        or  Color3.fromRGB(45, 45, 55)
+    if not Config.ShowHighlight then setRed(false) end
+end)
+
+UI.q.MouseButton1Click:Connect(function()
+    Config.FailsafeEnabled = not Config.FailsafeEnabled
+    UI.q.Text = "Q FAILSAFE : " .. (Config.FailsafeEnabled and "ON" or "OFF")
+    UI.q.BackgroundColor3 = Config.FailsafeEnabled
+        and Color3.fromRGB(46, 56, 78)
+        or  Color3.fromRGB(45, 45, 55)
+end)
+
+UI.close.MouseButton1Click:Connect(function()
+    running = false
+    enabled = false
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    conns = {}
+    if threatHl then threatHl:Destroy() end
+    pcall(function() UI.screen:Destroy() end)
+end)
+
+--=============================================================
+refreshLabels()
+print("[AutoBlock] v3 speed-adaptive burst | 633 st/s -> 7 taps x 28ms")
